@@ -15,7 +15,7 @@ import (
 	"sync"
 	"time"
 
-	ivsrealtime "github.com/aws/amazon-ivs-realtime-go"
+	ivsrealtime "github.com/aws/amazon-ivs-client-go/realtime"
 
 	"ivsnovasonic/bridge/internal/audio"
 )
@@ -53,17 +53,28 @@ func run() (bool, error) {
 		return false, err
 	}
 
-	source, err := ivsrealtime.NewAudioSource(uint32(wav.SampleRate), 1, ivsrealtime.PCMFormatS16Interleaved)
+	source, err := ivsrealtime.NewAudioSource(ivsrealtime.AudioSourceConfig{
+		SamplesPerSec: uint32(wav.SampleRate),
+		NumChannels:   1,
+		Format:        ivsrealtime.PCMFormatS16Interleaved,
+	})
 	if err != nil {
 		return false, err
 	}
 	defer source.Close()
-	playout := audio.NewPlayout(source, wav.SampleRate)
+	playout := audio.NewPlayout(sourceSink{source}, wav.SampleRate)
 
 	rec := &recorder{}
 	handler := &probeEvents{rec: rec, subscribed: make(chan struct{})}
 	strategy := &probeStrategy{source: source, joined: make(chan string, 1)}
-	stage, err := ivsrealtime.NewStage(*token, strategy, handler)
+	stage, err := ivsrealtime.NewStage(ivsrealtime.StageConfig{
+		Token:    *token,
+		Strategy: strategy,
+		Hooks: ivsrealtime.StageHooks{
+			OnConnectionStateChanged: handler.onConnectionStateChanged,
+			OnStreamsAdded:           handler.onStreamsAdded,
+		},
+	})
 	if err != nil {
 		return false, err
 	}
@@ -142,11 +153,11 @@ type probeStrategy struct {
 	once   sync.Once
 }
 
-func (*probeStrategy) SubscriptionTypes(p ivsrealtime.ParticipantInfo) ivsrealtime.SubscribeType {
+func (*probeStrategy) SubscriptionTypes(p ivsrealtime.ParticipantInfo) ivsrealtime.StreamType {
 	if p.Attributes["role"] == "bot" {
-		return ivsrealtime.SubscribeTypeAudio
+		return ivsrealtime.StreamTypeAudio
 	}
-	return ivsrealtime.SubscribeTypeNone
+	return ivsrealtime.StreamTypeNone
 }
 
 func (s *probeStrategy) ShouldPublish(p ivsrealtime.ParticipantInfo) bool {
@@ -159,21 +170,20 @@ func (s *probeStrategy) StreamsToPublish(ivsrealtime.ParticipantInfo) ivsrealtim
 }
 
 type probeEvents struct {
-	ivsrealtime.BaseStageEventCallbacks
 	rec        *recorder
 	subscribed chan struct{}
 	once       sync.Once
 }
 
-func (e *probeEvents) OnConnectionStateChanged(_ *ivsrealtime.Stage, state ivsrealtime.ConnectionState, err error) {
-	log.Printf("probe connection: %s %v", state, errOrEmpty(err))
+func (e *probeEvents) onConnectionStateChanged(ev ivsrealtime.ConnectionStateChangedEvent) {
+	log.Printf("probe connection: %s %v", ev.State, errOrEmpty(ev.Err))
 }
 
-func (e *probeEvents) OnStreamsAdded(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo, streams []ivsrealtime.StageStream) {
-	if p.Attributes["role"] != "bot" {
+func (e *probeEvents) onStreamsAdded(ev ivsrealtime.StreamsAddedEvent) {
+	if ev.Participant.Attributes["role"] != "bot" {
 		return
 	}
-	for _, st := range streams {
+	for _, st := range ev.Streams {
 		if a, ok := st.(ivsrealtime.AudioStageStream); ok {
 			if err := a.SetPCMCallback(e.rec.onPCM); err != nil {
 				log.Printf("subscribe to bot audio: %v", err)
@@ -184,11 +194,21 @@ func (e *probeEvents) OnStreamsAdded(_ *ivsrealtime.Stage, p ivsrealtime.Partici
 	}
 }
 
-func errOrEmpty(err error) any {
+// errOrEmpty formats an event's error, which is nil for an expected transition.
+func errOrEmpty(err *ivsrealtime.Error) any {
 	if err == nil {
 		return ""
 	}
 	return err
+}
+
+// sourceSink adapts an AudioSource to audio.Sink.
+type sourceSink struct {
+	source *ivsrealtime.AudioSource
+}
+
+func (s sourceSink) PushBuffer(data []byte, numFrames int, pts int64) error {
+	return s.source.PushBuffer(ivsrealtime.AudioBuffer{Data: data, NumFrames: numFrames, PTS: pts})
 }
 
 // recorder keeps the bot's audio and measures the reply.

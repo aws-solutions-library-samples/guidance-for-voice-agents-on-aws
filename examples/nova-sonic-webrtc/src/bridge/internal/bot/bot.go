@@ -9,7 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	ivsrealtime "github.com/aws/amazon-ivs-realtime-go"
+	ivsrealtime "github.com/aws/amazon-ivs-client-go/realtime"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 
 	"ivsnovasonic/bridge/internal/audio"
@@ -87,11 +87,15 @@ func Start(cfg Config, log *slog.Logger) (*Bot, error) {
 		stop:   make(chan struct{}),
 	}
 	var err error
-	b.source, err = ivsrealtime.NewAudioSource(nova.SampleRate, 1, ivsrealtime.PCMFormatS16Interleaved)
+	b.source, err = ivsrealtime.NewAudioSource(ivsrealtime.AudioSourceConfig{
+		SamplesPerSec: nova.SampleRate,
+		NumChannels:   1,
+		Format:        ivsrealtime.PCMFormatS16Interleaved,
+	})
 	if err != nil {
 		return nil, fmt.Errorf("bot: create audio source: %w", err)
 	}
-	b.playout = audio.NewPlayout(b.source, nova.SampleRate)
+	b.playout = audio.NewPlayout(sourceSink{b.source}, nova.SampleRate)
 	b.strat = &strategy{
 		source: b.source,
 		onJoined: func(p ivsrealtime.ParticipantInfo) {
@@ -107,7 +111,11 @@ func Start(cfg Config, log *slog.Logger) (*Bot, error) {
 		},
 	}
 
-	b.stage, err = ivsrealtime.NewStage(cfg.BotToken, b.strat, &stageEvents{b: b})
+	b.stage, err = ivsrealtime.NewStage(ivsrealtime.StageConfig{
+		Token:    cfg.BotToken,
+		Strategy: b.strat,
+		Hooks:    (&stageEvents{b: b}).hooks(),
+	})
 	if err != nil {
 		b.source.Close()
 		return nil, fmt.Errorf("bot: %w", describeTokenError(err))
@@ -250,56 +258,71 @@ func (b *Bot) logStats() {
 // stageEvents handles Stage callbacks. They all arrive on one serialized SDK
 // thread, which must never block, so anything slow goes to the controller.
 type stageEvents struct {
-	ivsrealtime.BaseStageEventCallbacks
 	b *Bot
 }
 
-func (e *stageEvents) OnConnectionStateChanged(_ *ivsrealtime.Stage, state ivsrealtime.ConnectionState, err error) {
-	e.b.log.Info("bot connection state", "state", state, "err", err)
-	if isFatal(err) {
-		e.b.reportFatal(err)
+// hooks wires the handlers into the SDK's StageHooks.
+func (e *stageEvents) hooks() ivsrealtime.StageHooks {
+	return ivsrealtime.StageHooks{
+		OnConnectionStateChanged:           e.onConnectionStateChanged,
+		OnParticipantJoined:                e.onParticipantJoined,
+		OnParticipantLeft:                  e.onParticipantLeft,
+		OnParticipantSubscribeStateChanged: e.onParticipantSubscribeStateChanged,
+		OnStreamsAdded:                     e.onStreamsAdded,
+		OnStreamsRemoved:                   e.onStreamsRemoved,
+		OnStreamsMutedChanged:              e.onStreamsMutedChanged,
+		OnError:                            e.onError,
 	}
 }
 
-func (e *stageEvents) OnParticipantJoined(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo) {
-	if isUser(p) {
-		e.b.post(ctrlMsg{kind: msgSeen, participantID: p.ParticipantID})
+func (e *stageEvents) onConnectionStateChanged(ev ivsrealtime.ConnectionStateChangedEvent) {
+	e.b.log.Info("bot connection state", "state", ev.State, "err", errOrNil(ev.Err))
+	if isFatal(ev.Err) {
+		e.b.reportFatal(ev.Err)
 	}
 }
 
-// OnParticipantLeft also fires when a participant stops publishing; either way
+func (e *stageEvents) onParticipantJoined(ev ivsrealtime.ParticipantJoinedEvent) {
+	if isUser(ev.Participant) {
+		e.b.post(ctrlMsg{kind: msgSeen, participantID: ev.Participant.ParticipantID})
+	}
+}
+
+// onParticipantLeft also fires when a participant stops publishing; either way
 // the bot can no longer hear them.
-func (e *stageEvents) OnParticipantLeft(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo) {
-	if !p.IsLocal {
-		e.b.post(ctrlMsg{kind: msgLeft, participantID: p.ParticipantID})
+func (e *stageEvents) onParticipantLeft(ev ivsrealtime.ParticipantLeftEvent) {
+	if !ev.Participant.IsLocal {
+		e.b.post(ctrlMsg{kind: msgLeft, participantID: ev.Participant.ParticipantID})
 	}
 }
 
-func (e *stageEvents) OnParticipantSubscribeStateChanged(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo, state ivsrealtime.SubscribeState) {
-	e.b.log.Info("subscribe state", "user", p.ParticipantID, "state", state, "active", e.b.strat.isActive(p.ParticipantID))
+func (e *stageEvents) onParticipantSubscribeStateChanged(ev ivsrealtime.ParticipantSubscribeStateChangedEvent) {
+	id := ev.Participant.ParticipantID
+	e.b.log.Info("subscribe state", "user", id, "state", ev.State, "active", e.b.strat.isActive(id))
 }
 
-func (e *stageEvents) OnStreamsMutedChanged(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo, streams []ivsrealtime.StageStream) {
-	for _, st := range streams {
-		if a, ok := st.(ivsrealtime.AudioStageStream); ok && !p.IsLocal {
-			e.b.log.Info("user audio mute changed", "user", p.ParticipantID, "muted", a.IsMuted())
+func (e *stageEvents) onStreamsMutedChanged(ev ivsrealtime.StreamsMutedChangedEvent) {
+	for _, st := range ev.Streams {
+		if a, ok := st.(ivsrealtime.AudioStageStream); ok && !ev.Participant.IsLocal {
+			e.b.log.Info("user audio mute changed", "user", ev.Participant.ParticipantID, "muted", a.IsMuted())
 		}
 	}
 }
 
-func (e *stageEvents) OnStreamsRemoved(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo, streams []ivsrealtime.StageStream) {
-	if !p.IsLocal {
-		e.b.log.Info("streams removed", "user", p.ParticipantID, "count", len(streams))
+func (e *stageEvents) onStreamsRemoved(ev ivsrealtime.StreamsRemovedEvent) {
+	if !ev.Participant.IsLocal {
+		e.b.log.Info("streams removed", "user", ev.Participant.ParticipantID, "count", len(ev.Streams))
 	}
 }
 
-// OnStreamsAdded attaches to the active user's audio. The bot subscribes to no
+// onStreamsAdded attaches to the active user's audio. The bot subscribes to no
 // one else, so other participants' streams do not arrive here.
-func (e *stageEvents) OnStreamsAdded(_ *ivsrealtime.Stage, p ivsrealtime.ParticipantInfo, streams []ivsrealtime.StageStream) {
+func (e *stageEvents) onStreamsAdded(ev ivsrealtime.StreamsAddedEvent) {
+	p := ev.Participant
 	if p.IsLocal || !e.b.strat.isActive(p.ParticipantID) {
 		return
 	}
-	for _, st := range streams {
+	for _, st := range ev.Streams {
 		a, ok := st.(ivsrealtime.AudioStageStream)
 		if !ok {
 			continue
@@ -312,10 +335,10 @@ func (e *stageEvents) OnStreamsAdded(_ *ivsrealtime.Stage, p ivsrealtime.Partici
 	}
 }
 
-func (e *stageEvents) OnError(_ *ivsrealtime.Stage, err error) {
-	e.b.log.Warn("stage error", "err", err)
-	if isFatal(err) {
-		e.b.reportFatal(err)
+func (e *stageEvents) onError(ev ivsrealtime.ErrorEvent) {
+	e.b.log.Warn("stage error", "err", ev.Err)
+	if isFatal(ev.Err) {
+		e.b.reportFatal(ev.Err)
 	}
 }
 
@@ -332,18 +355,44 @@ func (b *Bot) reportFatal(err error) {
 	}
 }
 
-func isFatal(err error) bool {
-	var ivsErr *ivsrealtime.Error
-	return errors.As(err, &ivsErr) && ivsErr.IsFatal
+// isFatal reports whether an SDK error ended the Stage. Events carry a nil
+// *Error for an expected transition.
+func isFatal(err *ivsrealtime.Error) bool {
+	return err != nil && err.IsFatal
 }
 
-// describeTokenError adds a hint when the SDK rejected the bot token.
+// errOrNil converts an event's *Error to an error for logging. A nil *Error
+// stored in an error interface makes a non-nil error, so it is converted to nil
+// and an expected transition logs no error.
+func errOrNil(err *ivsrealtime.Error) error {
+	if err == nil {
+		return nil
+	}
+	return err
+}
+
+// describeTokenError adds a hint when the SDK rejected the bot token. The SDK's
+// Error has no Is method, so the code is matched with errors.As.
 func describeTokenError(err error) error {
-	switch {
-	case errors.Is(err, &ivsrealtime.Error{Code: ivsrealtime.ErrorCodeStageExpiredToken}):
+	var ivsErr *ivsrealtime.Error
+	if !errors.As(err, &ivsErr) {
+		return err
+	}
+	switch ivsErr.Code {
+	case ivsrealtime.ErrorCodeStageExpiredToken:
 		return fmt.Errorf("BOT_TOKEN has expired; create a new one: %w", err)
-	case errors.Is(err, &ivsrealtime.Error{Code: ivsrealtime.ErrorCodeStageInvalidToken}):
+	case ivsrealtime.ErrorCodeStageInvalidToken:
 		return fmt.Errorf("BOT_TOKEN is not a valid participant token: %w", err)
 	}
 	return err
+}
+
+// sourceSink adapts an AudioSource to audio.Sink, which keeps the audio package
+// free of the SDK.
+type sourceSink struct {
+	source *ivsrealtime.AudioSource
+}
+
+func (s sourceSink) PushBuffer(data []byte, numFrames int, pts int64) error {
+	return s.source.PushBuffer(ivsrealtime.AudioBuffer{Data: data, NumFrames: numFrames, PTS: pts})
 }

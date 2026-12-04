@@ -5,7 +5,8 @@ import (
 	"time"
 )
 
-// Sink receives paced mono S16 PCM. *ivsrealtime.AudioSource satisfies it.
+// Sink receives paced mono S16 PCM. The bot and the e2e probe adapt the IVS
+// SDK's AudioSource to it, so this package does not depend on the SDK.
 type Sink interface {
 	PushBuffer(data []byte, numFrames int, pts int64) error
 }

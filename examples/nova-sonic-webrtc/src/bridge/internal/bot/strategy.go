@@ -7,7 +7,7 @@ package bot
 import (
 	"sync"
 
-	ivsrealtime "github.com/aws/amazon-ivs-realtime-go"
+	ivsrealtime "github.com/aws/amazon-ivs-client-go/realtime"
 )
 
 // strategy subscribes to audio from at most one participant, the user the bot
@@ -41,12 +41,12 @@ func (s *strategy) isActive(participantID string) bool {
 	return participantID != "" && participantID == s.active
 }
 
-func (s *strategy) SubscriptionTypes(p ivsrealtime.ParticipantInfo) ivsrealtime.SubscribeType {
+func (s *strategy) SubscriptionTypes(p ivsrealtime.ParticipantInfo) ivsrealtime.StreamType {
 	s.onSeen(p)
 	if s.isActive(p.ParticipantID) {
-		return ivsrealtime.SubscribeTypeAudio
+		return ivsrealtime.StreamTypeAudio
 	}
-	return ivsrealtime.SubscribeTypeNone
+	return ivsrealtime.StreamTypeNone
 }
 
 func (s *strategy) ShouldPublish(p ivsrealtime.ParticipantInfo) bool {

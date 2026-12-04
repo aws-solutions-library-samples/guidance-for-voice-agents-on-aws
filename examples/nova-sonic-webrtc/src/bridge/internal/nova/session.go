@@ -159,6 +159,19 @@ func dial(ctx context.Context, open openFunc, cfg Config, h Handler, log *slog.L
 	}
 	go s.readLoop()
 
+	// abort tears down a session that failed to start.
+	abort := func() {
+		s.closing.Store(true)
+		stream.Close()
+		cancel()
+		<-s.readerDone
+	}
+	// Until dial returns, cancelling ctx (for example on shutdown) also cancels
+	// the stream. InvokeModelWithBidirectionalStream can return before the
+	// HTTP/2 connection exists, so the session-start sends below can block, and
+	// they run on the stream's own context.
+	stopCancel := context.AfterFunc(ctx, cancel)
+
 	system := newID()
 	for _, ev := range []object{
 		sessionStart(),
@@ -169,15 +182,22 @@ func dial(ctx context.Context, open openFunc, cfg Config, h Handler, log *slog.L
 		audioContentStart(s.prompt, s.audioContent),
 	} {
 		if err := s.send(s.ctx, ev); err != nil {
-			s.closing.Store(true)
-			stream.Close()
-			cancel()
-			<-s.readerDone
+			stopCancel()
+			abort()
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			if serr := stream.Err(); serr != nil {
 				err = serr
 			}
 			return nil, fmt.Errorf("nova: start session: %s", describe(err))
 		}
+	}
+	// From here on the stream outlives ctx. If ctx was cancelled just as the
+	// sends finished, the stream is already cancelled, so give up.
+	if !stopCancel() {
+		abort()
+		return nil, ctx.Err()
 	}
 	go s.writeLoop()
 	if cfg.SessionLimit > 0 {
@@ -203,11 +223,11 @@ func (s *Session) SendAudio(pcm []byte) {
 // Close closes the audio input, prompt, and session in the order Nova Sonic
 // requires, then the stream, and waits for the session's goroutines, for at
 // most closeWait. OnEnd is not called for a session ended by Close. It is safe
-// to call more than once. On a wedged stream, Close returns after closeWait,
-// but its shutdown goroutine and the reader may stay behind until the stream
-// unblocks.
+// to call more than once, and on a nil Session, where it does nothing. On a
+// wedged stream, Close returns after closeWait, but its shutdown goroutine and
+// the reader may stay behind until the stream unblocks.
 func (s *Session) Close() {
-	if !s.closing.CompareAndSwap(false, true) {
+	if s == nil || !s.closing.CompareAndSwap(false, true) {
 		return
 	}
 	if s.limit != nil {

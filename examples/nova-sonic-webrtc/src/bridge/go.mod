@@ -3,7 +3,7 @@ module ivsnovasonic/bridge
 go 1.24
 
 require (
-	github.com/aws/amazon-ivs-realtime-go v1.49.0
+	github.com/aws/amazon-ivs-client-go/realtime v1.49.0
 	github.com/aws/aws-sdk-go-v2 v1.47.5
 	github.com/aws/aws-sdk-go-v2/config v1.33.12
 	github.com/aws/aws-sdk-go-v2/service/bedrockruntime v1.63.7

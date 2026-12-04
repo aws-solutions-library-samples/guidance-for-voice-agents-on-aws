@@ -61,7 +61,7 @@ The same architecture as an image:
 | [src/bridge/cmd/e2e-probe/](src/bridge/cmd/e2e-probe/) | Headless end-to-end test |
 | [infrastructure/](infrastructure/) | IAM policy, setup and run scripts |
 
-The SDK comes from the Go module `github.com/aws/amazon-ivs-realtime-go`, pinned in [src/bridge/go.mod](src/bridge/go.mod). It includes the native library for x86_64 and arm64.
+The SDK has two parts. The Go package `github.com/aws/amazon-ivs-client-go/realtime` is pinned in [src/bridge/go.mod](src/bridge/go.mod) and is source only. The native library, `libaws-ivs-realtime.so.1`, ships separately for x86_64 and arm64, and the setup script downloads the version that matches `go.mod`.
 
 ## Setup
 
@@ -79,13 +79,13 @@ The steps below run the sample on an Amazon Linux 2023 EC2 instance. [Where to r
 
 ### 2. Install and build on the instance
 
-The bridge gets the [IVS real-time streaming Linux broadcast SDK](https://docs.aws.amazon.com/ivs/latest/RealTimeUserGuide/broadcast-linux.html), version 1.49.0, as a Go module, so there is nothing to download separately. Clone this repository to the instance, then run the setup script from `examples/nova-sonic-webrtc/`:
+The bridge uses the [IVS real-time streaming Linux broadcast SDK](https://docs.aws.amazon.com/ivs/latest/RealTimeUserGuide/broadcast-linux.html), version 1.49.0. Clone this repository to the instance, then run the setup script from `examples/nova-sonic-webrtc/`:
 
 ```bash
-./infrastructure/setup-al2023.sh   # checks libcurl and CA certificates, installs Go 1.24 and gcc, builds bridge, e2e-probe and nova-check into src/bridge/bin/
+./infrastructure/setup-al2023.sh   # checks libcurl and CA certificates, installs Go 1.24, gcc and pkg-config, downloads the SDK, builds bridge, e2e-probe and nova-check into src/bridge/bin/
 ```
 
-The build downloads the SDK module, including its native library, into the Go module cache. The binaries find the library there through an rpath, so build them on the instance that runs them.
+The script downloads the SDK's native library for the instance's architecture from `https://broadcast.live-video.net/<version>/aws-ivs-realtime-<version>-linux-<arch>.tar.gz`, checks it against the published `SHA256SUMS`, and extracts it to `~/ivs-sdk/<version>` (set `IVS_SDK_DIR` to change the parent directory). It builds with `PKG_CONFIG_PATH` pointing at the SDK's `lib/pkgconfig`, then copies `libaws-ivs-realtime.so.1` into `src/bridge/bin/`. The binaries look for the library in their own directory first, so keep the `.so.1` next to them if you move them to another instance.
 
 ### 3. Create the participant tokens
 
@@ -160,7 +160,7 @@ A fresh session doesn't carry over the conversation. Nova Sonic starts again wit
 
 Run it on **EC2 with Amazon Linux 2023**. Constraints:
 
-- **Linux only.** The SDK ships `libaws-ivs-realtime.so` for x86_64 and arm64. It needs glibc 2.34 or newer, so it runs on AL2023 or Ubuntu 22.04+, not Amazon Linux 2. It also needs libcurl 7.68 or newer (`libcurl.so.4`) and a CA certificate bundle; AL2023 includes both. Building the bridge needs Go 1.24 or newer with cgo on, which the setup script installs.
+- **Linux only.** The SDK's native library, `libaws-ivs-realtime.so.1`, is built for x86_64 and arm64. It needs glibc 2.34 or newer, so it runs on AL2023 or Ubuntu 22.04+, not Amazon Linux 2. It also needs libcurl 7.68 or newer (`libcurl.so.4`) and a CA certificate bundle; AL2023 includes both. Building the bridge needs Go 1.24 or newer with cgo on, a C compiler and pkg-config, which the setup script installs.
 - **Capacity.** The bridge runs one conversation at a time, and its work is light. A `t4g.small` (arm64) or `t3.small` (x86_64) is enough; if the bridge stays above about 20% of a vCPU, use a `c7g.medium`.
 
 ECS on EC2 or Fargate also works once you want containers. The bridge has no special host needs beyond outbound UDP and TCP.
@@ -172,12 +172,14 @@ Work through these from the bottom up. Each level isolates one more part of the 
 ### 1. Unit tests (no AWS needed)
 
 ```bash
+export PATH=/usr/local/go/bin:$PATH
+export PKG_CONFIG_PATH=~/ivs-sdk/1.49.0/lib/pkgconfig   # the SDK the setup script downloaded
 cd src/bridge && go test ./...
 ```
 
-The tests cover resampling, PCM decoding, framing, playout pacing, barge-in, and the Nova Sonic session against a fake Bedrock stream.
+The tests cover resampling, PCM decoding, framing, playout pacing, barge-in, the Nova Sonic session against a fake Bedrock stream, and the bot's queue and subscription handling.
 
-`go test ./internal/...` also runs on macOS. `go test ./...` must run on Linux, because the `bridge` and `e2e-probe` binaries link against the `.so`.
+Every Go command that compiles the SDK package needs `PKG_CONFIG_PATH`, including `go test` and `go vet`. `go test ./internal/audio ./internal/nova ./internal/settings` needs neither the SDK nor Linux, so it also runs on macOS.
 
 ### 2. Nova Sonic alone (Bedrock, no IVS)
 

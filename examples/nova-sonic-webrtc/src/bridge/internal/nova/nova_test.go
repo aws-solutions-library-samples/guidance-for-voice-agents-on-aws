@@ -468,3 +468,52 @@ func TestDialFailures(t *testing.T) {
 		t.Error("setup send failure not reported")
 	}
 }
+
+// blockingStream's Send blocks until its context is cancelled, like a send on a
+// stream whose HTTP/2 connection does not exist yet.
+type blockingStream struct {
+	*fakeStream
+}
+
+func (blockingStream) Send(ctx context.Context, _ types.InvokeModelWithBidirectionalStreamInput) error {
+	<-ctx.Done()
+	return ctx.Err()
+}
+
+// Cancelling dial's context, for example on SIGTERM, must also cancel the
+// session-start sends, which run on the stream's own context.
+func TestDialCancelledDuringSessionStart(t *testing.T) {
+	f := blockingStream{newFakeStream()}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := dial(ctx, func(context.Context, string) (eventStream, error) { return f, nil }, Config{}, Handler{}, discard)
+		done <- err
+	}()
+	time.Sleep(20 * time.Millisecond) // let dial reach the blocked send
+	cancel()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Errorf("dial returned %v, want context.Canceled", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("dial ignored cancellation during session start")
+	}
+}
+
+// Once dial has returned, the session no longer depends on dial's context.
+func TestSessionOutlivesDialContext(t *testing.T) {
+	f := newFakeStream()
+	ctx, cancel := context.WithCancel(context.Background())
+	s, err := dial(ctx, func(context.Context, string) (eventStream, error) { return f, nil }, Config{}, Handler{}, discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	cancel()
+	time.Sleep(20 * time.Millisecond)
+	if err := s.ctx.Err(); err != nil {
+		t.Errorf("session context ended with dial's context: %v", err)
+	}
+}

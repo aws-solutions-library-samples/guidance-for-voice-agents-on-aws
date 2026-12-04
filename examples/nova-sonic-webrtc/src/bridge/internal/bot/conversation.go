@@ -60,6 +60,12 @@ type controller struct {
 	waiting []string
 	known   map[string]bool // on the Stage: waiting or active
 
+	// The controller's two calls out: open a Nova Sonic session for a
+	// conversation, and have the Stage re-run the strategy so the bot's
+	// subscription follows the active user.
+	dial            func(*conversation) (*nova.Session, error)
+	refreshStrategy func() error
+
 	// Backoff after failures: no conversation starts before retryAt, and
 	// retryC fires then to resume.
 	retryDelay time.Duration
@@ -69,12 +75,12 @@ type controller struct {
 
 func (b *Bot) runController() {
 	defer b.wg.Done()
-	c := &controller{b: b, known: map[string]bool{}}
+	c := &controller{b: b, known: map[string]bool{}, dial: b.dialNova, refreshStrategy: b.stage.RefreshStrategy}
 	for {
 		select {
 		case <-b.stop:
 			if c.active != nil {
-				c.end("shutdown")
+				c.end("shutdown", false)
 			}
 			return
 		case m := <-b.ctrl:
@@ -98,7 +104,10 @@ func (c *controller) handle(m ctrlMsg) {
 		}
 	case msgLeft:
 		if c.active != nil && c.active.userID == m.participantID {
-			c.end("user_left")
+			c.end("user_left", false)
+		} else if c.b.strat.isActive(m.participantID) {
+			// Still subscribed between two sessions (see msgNovaEnded).
+			c.unsubscribe(c.b.log.With("user", m.participantID))
 		}
 		delete(c.known, m.participantID)
 		c.waiting = slices.DeleteFunc(c.waiting, func(id string) bool { return id == m.participantID })
@@ -107,7 +116,12 @@ func (c *controller) handle(m ctrlMsg) {
 			return
 		}
 		conv := c.active
-		c.end(m.reason)
+		// With nobody else waiting, the next session is for the same user, so
+		// keep the subscription. The SDK applies strategy refreshes
+		// asynchronously, and an unsubscribe followed at once by a resubscribe
+		// can lose the resubscribe, leaving the bot unable to hear the user.
+		othersWaiting := slices.ContainsFunc(c.waiting, func(id string) bool { return c.known[id] })
+		c.end(m.reason, !othersWaiting)
 		if time.Since(conv.startedAt) < healthyConversation {
 			c.backOff("conversation ended early", m.reason)
 		} else {
@@ -154,7 +168,32 @@ func (c *controller) start(userID string) bool {
 	log := b.log.With("user", userID)
 	conv := &conversation{b: b, userID: userID, log: log, startedAt: time.Now()}
 
-	session, err := nova.Dial(b.ctx, b.cfg.Bedrock, nova.Config{
+	session, err := c.dial(conv)
+	if err != nil {
+		if b.ctx.Err() == nil {
+			log.Error("could not open a Nova Sonic session", "err", err)
+		}
+		return false
+	}
+	conv.session = session
+	c.active = conv
+	b.nova.Store(session)
+
+	// Subscribe to this user and no one else, unless the bot already is: the
+	// subscription is kept when the same user's next session follows at once.
+	if !b.strat.isActive(userID) {
+		b.strat.setActive(userID)
+		if err := c.refreshStrategy(); err != nil {
+			log.Warn("refresh strategy failed", "err", err)
+		}
+	}
+	log.Info("conversation started")
+	return true
+}
+
+// dialNova opens the Nova Sonic session for conv.
+func (b *Bot) dialNova(conv *conversation) (*nova.Session, error) {
+	return nova.Dial(b.ctx, b.cfg.Bedrock, nova.Config{
 		ModelID:      b.cfg.ModelID,
 		VoiceID:      b.cfg.VoiceID,
 		SystemPrompt: b.cfg.SystemPrompt,
@@ -170,28 +209,12 @@ func (c *controller) start(userID string) bool {
 			case <-b.stop:
 			}
 		},
-	}, log)
-	if err != nil {
-		if b.ctx.Err() == nil {
-			log.Error("could not open a Nova Sonic session", "err", err)
-		}
-		return false
-	}
-	conv.session = session
-	c.active = conv
-	b.nova.Store(session)
-
-	// Subscribe to this user and no one else.
-	b.strat.setActive(userID)
-	if err := b.stage.RefreshStrategy(); err != nil {
-		log.Warn("refresh strategy failed", "err", err)
-	}
-	log.Info("conversation started")
-	return true
+	}, conv.log)
 }
 
-// end closes the active conversation and unsubscribes from its user.
-func (c *controller) end(reason string) {
+// end closes the active conversation. It unsubscribes from its user unless
+// keepSubscription is set, because the same user's next session follows.
+func (c *controller) end(reason string, keepSubscription bool) {
 	conv := c.active
 	c.active = nil
 	b := c.b
@@ -200,12 +223,20 @@ func (c *controller) end(reason string) {
 	conv.session.Close()
 	flushed := b.playout.Flush()
 
-	b.strat.setActive("")
-	if err := b.stage.RefreshStrategy(); err != nil {
-		conv.log.Warn("refresh strategy failed", "err", err)
+	if !keepSubscription {
+		c.unsubscribe(conv.log)
 	}
-	conv.log.Info("conversation ended", "reason", reason, "unplayedMs", flushed*1000/nova.SampleRate)
+	conv.log.Info("conversation ended", "reason", reason, "unplayedMs", flushed*1000/nova.SampleRate,
+		"keptSubscription", keepSubscription)
 	b.logStats()
+}
+
+// unsubscribe stops the bot hearing anyone.
+func (c *controller) unsubscribe(log *slog.Logger) {
+	c.b.strat.setActive("")
+	if err := c.refreshStrategy(); err != nil {
+		log.Warn("refresh strategy failed", "err", err)
+	}
 }
 
 func (conv *conversation) onAudio(pcm []byte) {

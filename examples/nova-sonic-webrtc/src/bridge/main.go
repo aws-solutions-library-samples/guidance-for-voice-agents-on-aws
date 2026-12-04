@@ -18,7 +18,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	ivsrealtime "github.com/aws/amazon-ivs-realtime-go"
+	ivsrealtime "github.com/aws/amazon-ivs-client-go/realtime"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/bedrockruntime"
 
