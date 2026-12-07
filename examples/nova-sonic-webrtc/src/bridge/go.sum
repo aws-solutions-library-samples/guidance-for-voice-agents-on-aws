@@ -1,3 +1,5 @@
+github.com/aws/amazon-ivs-client-go/realtime v1.49.0 h1:CpzlydJBMP39GnBFEbf/Q5MXo7w4YeMweGIgfnJEMQo=
+github.com/aws/amazon-ivs-client-go/realtime v1.49.0/go.mod h1:bKq56lSsK0gss4ivXU2HDbenHytJuYsOcTCvaSnIV2U=
 github.com/aws/aws-sdk-go-v2 v1.47.5 h1:5yA+A+BiXbDq1ZLbYwPViwhEGDMdR0MEhL8Jh2LnLS4=
 github.com/aws/aws-sdk-go-v2 v1.47.5/go.mod h1:iNIkogrRvFwm+1OQIUOP2lPBtlXZboOIUWiCa+pHEMw=
 github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.24 h1:t7FxqJ5KHDeKceyD4HtGaG6z7hMSeVGjs5/4c+L5ArM=
